@@ -107,13 +107,18 @@ bool ids_from_topk(ov::Output<ov::Node> ids) {
 }
 
 // An id of -1 skips the slot and zeroes the matching row of the result. The skipped slot looks up a
-// valid expert, and the result is multiplied by this mask: 1 for a kept slot, 0 for a skipped one,
-// shaped [ids..., 1] to broadcast over the row.
-ov::Output<ov::Node> kept_slots_mask(const ov::Output<ov::Node> & ids, const ov::element::Type & type) {
+// valid expert, and this mask is true for a kept slot and false for a skipped one, shaped [ids..., 1]
+// to broadcast over the row. zero_skipped_slots selects 0 rather than multiplying by the mask, so that
+// a row made infinite by the weight scale still becomes 0.
+ov::Output<ov::Node> kept_slots_mask(const ov::Output<ov::Node> & ids) {
     auto zero = ov::op::v0::Constant::create(ids.get_element_type(), ov::Shape{}, {0});
     ov::Output<ov::Node> keep = std::make_shared<ov::op::v1::GreaterEqual>(ids, zero);
-    keep = std::make_shared<ov::op::v0::Convert>(keep, type);
     return std::make_shared<ov::op::v0::Unsqueeze>(keep, const_i64({-1}));
+}
+
+ov::Output<ov::Node> zero_skipped_slots(const ov::Output<ov::Node> & result, const ov::Output<ov::Node> & keep) {
+    auto zero = ov::op::v0::Constant::create(result.get_element_type(), ov::Shape{}, {0});
+    return std::make_shared<ov::op::v1::Select>(keep, result, zero);
 }
 
 ov::Output<ov::Node> clamp_skipped_ids(const ov::Output<ov::Node> & ids) {
@@ -191,7 +196,7 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4_packed(const NodeContext & conte
     // Gather and MatMul handle repeated ids, so clamping a skipped slot to expert 0 is enough here.
     std::optional<ov::Output<ov::Node>> keep;
     if (!ids_from_topk(ids)) {
-        keep = kept_slots_mask(ids, output_type);
+        keep = kept_slots_mask(ids);
         ids = clamp_skipped_ids(ids);
     }
 
@@ -256,7 +261,7 @@ ov::Output<ov::Node> translate_mul_mat_id_mxfp4_packed(const NodeContext & conte
         result = std::make_shared<ov::op::v0::Convert>(result, output_type);
     }
     if (keep) {
-        result = std::make_shared<ov::op::v1::Multiply>(result, *keep);
+        result = zero_skipped_slots(result, *keep);
     }
     return result;
 }
@@ -363,7 +368,7 @@ OutputVector translate_mul_mat_id(const NodeContext & context) {
     const auto output_type = context.get_output_type();
     std::optional<ov::Output<ov::Node>> keep;
     if (!ids_from_topk(ids)) {
-        keep = kept_slots_mask(ids, output_type);
+        keep = kept_slots_mask(ids);
         ids = distinct_ids_for_skipped_slots(ids);
     }
 
@@ -403,10 +408,10 @@ OutputVector translate_mul_mat_id(const NodeContext & context) {
                                       weights_shape);
         const int64_t n_expert = weights_shape[rank.get_length() - 3].get_length();
         const int64_t n_out = weights_shape[rank.get_length() - 2].get_length();
-        result = apply_weight_scale(result, context.get_input(3), ids, n_expert, n_out);
+        result = apply_weight_scale(result, process_view_input_new(context, 3), ids, n_expert, n_out);
     }
     if (keep) {
-        result = std::make_shared<ov::op::v1::Multiply>(result, *keep);
+        result = zero_skipped_slots(result, *keep);
     }
 
     return rename_outputs_with_suffix({result}, context.get_name());
